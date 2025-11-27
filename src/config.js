@@ -13,6 +13,7 @@ const CONFIG = {
         db: 0xdc2626, waf: 0xa855f7,
         s3: 0x10b981, line: 0x475569,
         lineActive: 0x38bdf8,
+        asg: 0x00d4ff,
         requestWeb: 0x4ade80, // Green
         requestApi: 0xffa500, // Orange
         requestFraud: 0xff00ff, // Pink
@@ -37,7 +38,8 @@ const CONFIG = {
                 { level: 3, capacity: 50, cost: 600 }
             ]
         },
-        s3: { name: "S3 Storage", cost: 25, type: 's3', processingTime: 200, capacity: 100, upkeep: 5 }
+        s3: { name: "S3 Storage", cost: 25, type: 's3', processingTime: 200, capacity: 100, upkeep: 5 },
+        asg: { name: "Auto Scaling Group", cost: 75, type: 'asg', processingTime: 0, capacity: 0, upkeep: 20 }
     },
     survival: {
         startBudget: 500,

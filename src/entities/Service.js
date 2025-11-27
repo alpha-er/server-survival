@@ -32,6 +32,10 @@ class Service {
                 geo = new THREE.CylinderGeometry(1.8, 1.5, 1.5, 8);
                 mat = new THREE.MeshStandardMaterial({ color: CONFIG.colors.s3, ...materialProps });
                 break;
+            case 'asg':
+                geo = new THREE.TorusGeometry(1.5, 0.4, 12, 24);
+                mat = new THREE.MeshStandardMaterial({ color: CONFIG.colors.asg, emissive: CONFIG.colors.asg, emissiveIntensity: 0.3, ...materialProps });
+                break;
         }
 
         this.mesh = new THREE.Mesh(geo, mat);
@@ -41,6 +45,7 @@ class Service {
         else if (type === 'alb') this.mesh.position.y += 0.75;
         else if (type === 'compute') this.mesh.position.y += 1.5;
         else if (type === 's3') this.mesh.position.y += 0.75;
+        else if (type === 'asg') this.mesh.position.y += 1;
         else this.mesh.position.y += 1;
 
         this.mesh.castShadow = true;
@@ -57,6 +62,13 @@ class Service {
         this.tier = 1;
         this.tierRings = [];
         this.rrIndex = 0;
+
+        // ASG-specific properties
+        if (type === 'asg') {
+            this.scaleCooldown = 0;
+            this.scaleCheckInterval = 2; // Check every 2 seconds
+            this.managedCompute = []; // Track spawned compute instances
+        }
 
         serviceGroup.add(this.mesh);
     }
@@ -102,6 +114,30 @@ class Service {
     update(dt) {
         if (STATE.upkeepEnabled) {
             STATE.money -= (this.config.upkeep / 60) * dt;
+        }
+
+        // ASG autoscaling logic
+        if (this.type === 'asg') {
+            // Use real time for cooldown, not scaled time
+            // This ensures ASG responds at the same rate regardless of time scale
+            const realDt = STATE.timeScale > 0 ? dt / STATE.timeScale : dt;
+            this.scaleCooldown -= realDt;
+            if (this.scaleCooldown <= 0) {
+                this.scaleCooldown = this.scaleCheckInterval;
+                this.checkAndScale();
+            }
+            // Update load ring based on managed compute
+            const avgLoad = this.getAverageComputeLoad();
+            if (avgLoad > 0.8) {
+                this.loadRing.material.color.setHex(0xff0000);
+                this.loadRing.material.opacity = 0.8;
+            } else if (avgLoad > 0.5) {
+                this.loadRing.material.color.setHex(0xffaa00);
+                this.loadRing.material.opacity = 0.6;
+            } else {
+                this.loadRing.material.color.setHex(0x00ff00);
+                this.loadRing.material.opacity = 0.3;
+            }
         }
 
         this.processQueue();
@@ -179,6 +215,109 @@ class Service {
 
     get totalLoad() {
         return (this.processing.length + this.queue.length) / (this.config.capacity * 2);
+    }
+
+    getAverageComputeLoad() {
+        const connectedCompute = this.connections
+            .map(id => STATE.services.find(s => s.id === id))
+            .filter(s => s && s.type === 'compute');
+
+        if (connectedCompute.length === 0) return 0;
+
+        // Calculate load based only on processing (not queue)
+        const totalLoad = connectedCompute.reduce((sum, c) => {
+            const processingLoad = c.processing.length / c.config.capacity;
+            return sum + processingLoad;
+        }, 0);
+        return totalLoad / connectedCompute.length;
+    }
+
+    checkAndScale() {
+        // Find connected compute instances
+        const connectedCompute = this.connections
+            .map(id => STATE.services.find(s => s.id === id))
+            .filter(s => s && s.type === 'compute');
+
+        if (connectedCompute.length === 0) return;
+
+        // Check if any compute is overloaded (processing load > 0.5)
+        // Only consider processing, not queue
+        const overloadedCompute = connectedCompute.find(c => {
+            const processingLoad = c.processing.length / c.config.capacity;
+            return processingLoad > 0.5;
+        });
+
+        if (overloadedCompute) {
+            // Find ALB that connects to this compute
+            const alb = STATE.services.find(s =>
+                s.type === 'alb' && s.connections.includes(overloadedCompute.id)
+            );
+
+            if (!alb) return;
+
+            // Check if we have enough money
+            if (STATE.money < CONFIG.services.compute.cost) return;
+
+            // Find a nearby position for the new compute
+            const offset = 4;
+            const angle = Math.random() * Math.PI * 2;
+            const newPos = new THREE.Vector3(
+                overloadedCompute.position.x + Math.cos(angle) * offset,
+                0,
+                overloadedCompute.position.z + Math.sin(angle) * offset
+            );
+
+            // Snap to grid
+            const s = CONFIG.tileSize;
+            newPos.x = Math.round(newPos.x / s) * s;
+            newPos.z = Math.round(newPos.z / s) * s;
+
+            // Check if position is occupied
+            if (STATE.services.find(svc => svc.position.distanceTo(newPos) < 1)) return;
+
+            // Create new compute instance
+            STATE.money -= CONFIG.services.compute.cost;
+            const newCompute = new Service('compute', newPos);
+            STATE.services.push(newCompute);
+            this.managedCompute.push(newCompute.id);
+
+            // Connect ASG to new compute
+            this.connections.push(newCompute.id);
+            const asgPts = [this.position.clone(), newCompute.position.clone()];
+            asgPts[0].y = asgPts[1].y = 1;
+            const asgGeo = new THREE.BufferGeometry().setFromPoints(asgPts);
+            const asgMat = new THREE.LineBasicMaterial({ color: CONFIG.colors.line });
+            const asgLine = new THREE.Line(asgGeo, asgMat);
+            connectionGroup.add(asgLine);
+            STATE.connections.push({ from: this.id, to: newCompute.id, mesh: asgLine });
+
+            // Connect ALB to new compute
+            alb.connections.push(newCompute.id);
+            const pts = [alb.position.clone(), newCompute.position.clone()];
+            pts[0].y = pts[1].y = 1;
+            const geo = new THREE.BufferGeometry().setFromPoints(pts);
+            const mat = new THREE.LineBasicMaterial({ color: CONFIG.colors.line });
+            const line = new THREE.Line(geo, mat);
+            connectionGroup.add(line);
+            STATE.connections.push({ from: alb.id, to: newCompute.id, mesh: line });
+
+            // Connect new compute to same targets as overloaded compute (DB/S3)
+            overloadedCompute.connections.forEach(targetId => {
+                const target = STATE.services.find(s => s.id === targetId);
+                if (!target) return;
+
+                newCompute.connections.push(targetId);
+                const targetPts = [newCompute.position.clone(), target.position.clone()];
+                targetPts[0].y = targetPts[1].y = 1;
+                const targetGeo = new THREE.BufferGeometry().setFromPoints(targetPts);
+                const targetMat = new THREE.LineBasicMaterial({ color: CONFIG.colors.line });
+                const targetLine = new THREE.Line(targetGeo, targetMat);
+                connectionGroup.add(targetLine);
+                STATE.connections.push({ from: newCompute.id, to: targetId, mesh: targetLine });
+            });
+
+            STATE.sound.playPlace();
+        }
     }
 
     destroy() {

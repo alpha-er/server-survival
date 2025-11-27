@@ -92,6 +92,16 @@ function resetGame(mode = 'survival') {
     STATE.timeScale = 0;
     STATE.spawnTimer = 0;
 
+    // Initialize achievement tracking
+    if (typeof achievementManager !== 'undefined') {
+        achievementManager.reset();
+    }
+
+    // Initialize auto-save
+    if (typeof saveManager !== 'undefined') {
+        saveManager.startAutoSave();
+    }
+
     // Clear visual elements
     while (serviceGroup.children.length > 0) {
         serviceGroup.remove(serviceGroup.children[0]);
@@ -230,10 +240,16 @@ function updateScore(req, outcome) {
             STATE.score.web += points.WEB_SCORE;
             STATE.score.total += points.WEB_SCORE;
             STATE.money += points.WEB_REWARD;
+            if (typeof achievementManager !== 'undefined') {
+                achievementManager.onEarnings(points.WEB_REWARD);
+            }
         } else if (req.type === TRAFFIC_TYPES.API) {
             STATE.score.api += points.API_SCORE;
             STATE.score.total += points.API_SCORE;
             STATE.money += points.API_REWARD;
+            if (typeof achievementManager !== 'undefined') {
+                achievementManager.onEarnings(points.API_REWARD);
+            }
         }
     } else if (outcome === 'FAILED') {
         STATE.reputation += points.FAIL_REPUTATION;
@@ -247,6 +263,11 @@ function finishRequest(req) {
     STATE.requestsProcessed++;
     updateScore(req, 'COMPLETED');
     removeRequest(req);
+
+    // Track achievement progress
+    if (typeof achievementManager !== 'undefined') {
+        achievementManager.onRequestSuccess();
+    }
 }
 
 function failRequest(req) {
@@ -255,6 +276,11 @@ function failRequest(req) {
     STATE.sound.playFail();
     req.mesh.material.color.setHex(CONFIG.colors.requestFail);
     setTimeout(() => removeRequest(req), 500);
+
+    // Track achievement progress
+    if (typeof achievementManager !== 'undefined') {
+        achievementManager.onRequestFail();
+    }
 }
 
 function removeRequest(req) {
@@ -341,10 +367,11 @@ function createConnection(fromId, toId) {
     else if (t1 === 'waf' && t2 === 'alb') valid = true;
     else if (t1 === 'alb' && t2 === 'compute') valid = true;
     else if (t1 === 'compute' && (t2 === 'db' || t2 === 's3')) valid = true;
+    else if (t1 === 'asg' && t2 === 'compute') valid = true;
 
     if (!valid) {
         new Audio('assets/sounds/click-9.mp3').play();
-        console.error("Invalid connection topology: WAF/ALB from Internet -> WAF -> ALB -> Compute -> (RDS/S3)");
+        console.error("Invalid connection topology: WAF/ALB from Internet -> WAF -> ALB -> Compute -> (RDS/S3), ASG -> Compute");
         return;
     }
 
@@ -452,7 +479,7 @@ container.addEventListener('mousedown', (e) => {
     else if (STATE.activeTool === 'connect' && (i.type === 'service' || i.type === 'internet')) {
         if (STATE.selectedNodeId) { createConnection(STATE.selectedNodeId, i.id); STATE.selectedNodeId = null; }
         else { STATE.selectedNodeId = i.id; new Audio('assets/sounds/click-5.mp3').play(); }
-    } else if (['waf', 'alb', 'lambda', 'db', 's3'].includes(STATE.activeTool)) {
+    } else if (['waf', 'alb', 'lambda', 'db', 's3', 'asg'].includes(STATE.activeTool)) {
         if ((STATE.activeTool === 'lambda' && i.type === 'service') || (STATE.activeTool === 'db' && i.type === 'service')) {
             const svc = STATE.services.find(s => s.id === i.id);
             if (svc && ((STATE.activeTool === 'lambda' && svc.type === 'compute') || (STATE.activeTool === 'db' && svc.type === 'db'))) {
@@ -461,7 +488,7 @@ container.addEventListener('mousedown', (e) => {
             }
         }
         if (i.type === 'ground') {
-            createService({ 'waf': 'waf', 'alb': 'alb', 'lambda': 'compute', 'db': 'db', 's3': 's3' }[STATE.activeTool], snapToGrid(i.pos));
+            createService({ 'waf': 'waf', 'alb': 'alb', 'lambda': 'compute', 'db': 'db', 's3': 's3', 'asg': 'asg' }[STATE.activeTool], snapToGrid(i.pos));
         }
     }
 });
@@ -500,12 +527,31 @@ container.addEventListener('mousemove', (e) => {
         if (s) {
             t.style.display = 'block'; t.style.left = e.clientX + 15 + 'px'; t.style.top = e.clientY + 15 + 'px';
 
-            const load = s.processing.length / s.config.capacity;
-            let loadColor = load > 0.8 ? 'text-red-400' : (load > 0.4 ? 'text-yellow-400' : 'text-green-400');
+            // Special tooltip for ASG
+            if (s.type === 'asg') {
+                const computeCount = s.managedCompute.length;
+                const connectedCompute = s.connections
+                    .map(id => STATE.services.find(svc => svc.id === id))
+                    .filter(svc => svc && svc.type === 'compute');
 
-            t.innerHTML = `<strong class="text-blue-300">${s.config.name}</strong> <span class="text-xs text-yellow-400">T${s.tier || 1}</span><br>
-            Queue: <span class="${loadColor}">${s.queue.length}</span><br>
-            Load: <span class="${loadColor}">${s.processing.length}/${s.config.capacity}</span>`;
+                const avgLoad = connectedCompute.length > 0
+                    ? connectedCompute.reduce((sum, c) => sum + (c.processing.length / c.config.capacity), 0) / connectedCompute.length
+                    : 0;
+
+                let loadColor = avgLoad > 0.8 ? 'text-red-400' : (avgLoad > 0.5 ? 'text-yellow-400' : 'text-green-400');
+
+                t.innerHTML = `<strong class="text-blue-300">${s.config.name}</strong><br>
+                Managed Instances: <span class="text-cyan-400">${computeCount}</span><br>
+                Connected Compute: <span class="text-cyan-400">${connectedCompute.length}</span><br>
+                Avg Compute Load: <span class="${loadColor}">${(avgLoad * 100).toFixed(0)}%</span>`;
+            } else {
+                const load = s.processing.length / s.config.capacity;
+                let loadColor = load > 0.8 ? 'text-red-400' : (load > 0.4 ? 'text-yellow-400' : 'text-green-400');
+
+                t.innerHTML = `<strong class="text-blue-300">${s.config.name}</strong> <span class="text-xs text-yellow-400">T${s.tier || 1}</span><br>
+                Queue: <span class="${loadColor}">${s.queue.length}</span><br>
+                Load: <span class="${loadColor}">${s.processing.length}/${s.config.capacity}</span>`;
+            }
 
             // Reset previous highlights
             STATE.services.forEach(svc => {
@@ -555,6 +601,11 @@ function animate(time) {
     STATE.services.forEach(s => s.update(dt));
     STATE.requests.forEach(r => r.update(dt));
 
+    // Check achievements
+    if (typeof achievementManager !== 'undefined') {
+        achievementManager.checkAchievements(dt * 1000); // Convert back to ms
+    }
+
     STATE.spawnTimer += dt;
     if (STATE.currentRPS > 0 && STATE.spawnTimer > (1 / STATE.currentRPS)) {
         STATE.spawnTimer = 0;
@@ -584,6 +635,11 @@ function animate(time) {
         document.getElementById('modal-desc').innerText = `Final Score: ${STATE.score.total}`;
         document.getElementById('modal').classList.remove('hidden');
         STATE.sound.playGameOver();
+
+        // Stop auto-save on game over
+        if (typeof saveManager !== 'undefined') {
+            saveManager.stopAutoSave();
+        }
     }
 
     renderer.render(scene, camera);

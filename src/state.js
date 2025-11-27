@@ -41,5 +41,17 @@ const STATE = {
 
     // Menu state
     gameStarted: false,
-    previousTimeScale: 1
+    previousTimeScale: 1,
+
+    // Achievement tracking
+    unlockedAchievements: new Set(),
+    achievementQueue: [], // For showing unlock notifications
+    consecutiveSuccesses: 0,
+    consecutiveFails: 0,
+    perfectReputationTime: 0,
+    profitableTime: 0,
+    totalEarnings: 0,
+    fullStackBuilt: false,
+    fullStackBuildTime: null,
+    gameStartTime: null
 };
